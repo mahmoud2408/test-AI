@@ -1,134 +1,238 @@
-# 1. Imports et configuration
-import os
-import tensorflow as tf
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-from tensorflow.keras.applications import MobileNetV2
-from tensorflow.keras.models import Model
-from tensorflow.keras.layers import GlobalAveragePooling2D, Dense, Dropout
-from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping, ReduceLROnPlateau
-import nltk
-nltk.download('brown')
+"""Train and evaluate a MobileNetV2 fruit-image classifier."""
+
+import argparse
+import json
+import random
+from pathlib import Path
+
+IMAGE_SIZE = (100, 100)
+IMAGE_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png"}
 
 
-# 2. Chemins vers les répertoires (à adapter)
-base_dir = '/path/to/fruits-360'  # dossier racine du repo fruits-360-100x100
-train_dir = os.path.join(base_dir, 'Training')
-valid_dir = os.path.join(base_dir, 'Test')    # Fruits-360 sépare Training/Test
+def class_images(folder):
+    return sorted(
+        p
+        for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
 
-# 3. Générateurs avec augmentation pour l'entraînement
-IMG_SIZE = (100, 100)
-BATCH_SIZE = 32
 
-train_gen = ImageDataGenerator(
-    rescale=1./255,
-    rotation_range=20,
-    width_shift_range=0.1,
-    height_shift_range=0.1,
-    zoom_range=0.2,
-    horizontal_flip=True,
-    fill_mode='nearest'
-).flow_from_directory(
-    train_dir,
-    target_size=IMG_SIZE,
-    batch_size=BATCH_SIZE,
-    class_mode='categorical'
-)
+def split_images(dataset_root, selected_classes, validation_fraction, seed, limit=None):
+    """Use Fruits-360's test directory only for the final evaluation."""
+    training = dataset_root / "Training"
+    testing = dataset_root / "Test"
+    if not training.is_dir() or not testing.is_dir():
+        raise ValueError("The dataset must contain Training and Test directories.")
 
-valid_gen = ImageDataGenerator(
-    rescale=1./255
-).flow_from_directory(
-    valid_dir,
-    target_size=IMG_SIZE,
-    batch_size=BATCH_SIZE,
-    class_mode='categorical'
-)
+    train_classes = {p.name for p in training.iterdir() if p.is_dir()}
+    test_classes = {p.name for p in testing.iterdir() if p.is_dir()}
+    classes = sorted(selected_classes or train_classes)
+    if len(set(classes)) != len(classes) or len(classes) < 2:
+        raise ValueError("Select at least two distinct classes.")
+    if not set(classes) <= train_classes & test_classes:
+        raise ValueError("Every selected class must exist in both Training and Test.")
+    if not selected_classes and train_classes != test_classes:
+        raise ValueError("Training and Test contain different classes.")
 
-# 4. Construction du modèle (transfer learning MobileNetV2)
-base_model = MobileNetV2(
-    input_shape=IMG_SIZE + (3,),
-    include_top=False,
-    weights='imagenet'
-)
-x = base_model.output
-x = GlobalAveragePooling2D()(x)
-x = Dropout(0.3)(x)
-predictions = Dense(train_gen.num_classes, activation='softmax')(x)
-model = Model(inputs=base_model.input, outputs=predictions)
+    rng = random.Random(seed)
+    train_files = []
+    validation_files = []
+    test_files = []
 
-# Geler le backbone pour commencer
-for layer in base_model.layers:
-    layer.trainable = False
+    for label, name in enumerate(classes):
+        candidates = class_images(training / name)
+        held_out = class_images(testing / name)
+        rng.shuffle(candidates)
+        if limit is not None:
+            rng.shuffle(held_out)
+            candidates, held_out = candidates[:limit], held_out[:limit]
+        if len(candidates) < 2 or not held_out:
+            raise ValueError(
+                f"{name} needs at least two training images and one test image."
+            )
 
-model.compile(
-    optimizer='adam',
-    loss='categorical_crossentropy',
-    metrics=['accuracy']
-)
-model.summary()
+        validation_count = min(
+            len(candidates) - 1, max(1, round(len(candidates) * validation_fraction))
+        )
+        validation_files.extend((path, label) for path in candidates[:validation_count])
+        train_files.extend((path, label) for path in candidates[validation_count:])
+        test_files.extend((path, label) for path in held_out)
 
-# 5. Callbacks
-checkpoint = ModelCheckpoint(
-    'best_fruit_model.h5',
-    monitor='val_loss',
-    save_best_only=True,
-    verbose=1
-)
-earlystop = EarlyStopping(
-    monitor='val_loss',
-    patience=5,
-    restore_best_weights=True,
-    verbose=1
-)
-reduce_lr = ReduceLROnPlateau(
-    monitor='val_loss',
-    factor=0.5,
-    patience=3,
-    verbose=1
-)
+    return classes, train_files, validation_files, test_files
 
-# 6. Entraînement phase 1 : tête seule
-history1 = model.fit(
-    train_gen,
-    epochs=10,
-    validation_data=valid_gen,
-    callbacks=[checkpoint, earlystop, reduce_lr]
-)
 
-# 7. Fine-tuning : débloquer les dernières couches du backbone
-for layer in base_model.layers[-30:]:
-    layer.trainable = True
+def make_dataset(tf, files, batch_size, seed=None):
+    paths, labels = zip(*files)
+    dataset = tf.data.Dataset.from_tensor_slices(
+        ([str(path) for path in paths], list(labels))
+    )
+    if seed is not None:
+        dataset = dataset.shuffle(len(files), seed=seed, reshuffle_each_iteration=True)
 
-model.compile(
-    optimizer=tf.keras.optimizers.Adam(1e-5),
-    loss='categorical_crossentropy',
-    metrics=['accuracy']
-)
+    def decode(path, label):
+        raw = tf.io.read_file(path)
+        image = tf.io.decode_image(raw, channels=3, expand_animations=False)
+        image.set_shape((None, None, 3))
+        return tf.image.resize(image, IMAGE_SIZE), label
 
-history2 = model.fit(
-    train_gen,
-    epochs=10,
-    validation_data=valid_gen,
-    callbacks=[checkpoint, earlystop, reduce_lr]
-)
+    return (
+        dataset.map(decode, num_parallel_calls=tf.data.AUTOTUNE)
+        .batch(batch_size)
+        .prefetch(tf.data.AUTOTUNE)
+    )
 
-# 8. Évaluation finale sur le set de validation
-loss, acc = model.evaluate(valid_gen)
-print(f"Validation loss: {loss:.4f}, accuracy: {acc:.4f}")
 
-# 9. Quelques prédictions exemples
-import numpy as np
-from tensorflow.keras.preprocessing import image
+def train(args, classes, training_files, validation_files, test_files):
+    import tensorflow as tf
 
-def predict_image(img_path):
-    img = image.load_img(img_path, target_size=IMG_SIZE)
-    x = image.img_to_array(img) / 255.0
-    x = np.expand_dims(x, axis=0)
-    preds = model.predict(x)[0]
-    idx = np.argmax(preds)
-    label = list(train_gen.class_indices.keys())[idx]
-    return label, preds[idx]
+    tf.keras.utils.set_random_seed(args.seed)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = args.output_dir / "best.keras"
+    metrics_path = args.output_dir / "metrics.json"
+    if checkpoint_path.exists() or metrics_path.exists():
+        raise FileExistsError(
+            "Choose an output directory without best.keras or metrics.json."
+        )
 
-# Exemple
-sample_path = os.path.join(valid_dir, 'Apple Braeburn', '0_100.jpg')
-label, prob = predict_image(sample_path)
-print(f"Prédit : {label} ({prob*100:.1f} %)")
+    training = make_dataset(tf, training_files, args.batch_size, args.seed)
+    validation = make_dataset(tf, validation_files, args.batch_size)
+    test = make_dataset(tf, test_files, args.batch_size)
+
+    keras = tf.keras
+    backbone = keras.applications.MobileNetV2(
+        input_shape=(*IMAGE_SIZE, 3),
+        include_top=False,
+        weights=None if args.random_init else "imagenet",
+    )
+    backbone.trainable = False
+    inputs = keras.Input(shape=(*IMAGE_SIZE, 3))
+    augmented = keras.Sequential(
+        [keras.layers.RandomFlip("horizontal"), keras.layers.RandomRotation(0.06)],
+        name="training_augmentation",
+    )(inputs)
+    scaled = keras.layers.Rescaling(1 / 127.5, offset=-1)(augmented)
+    features = backbone(scaled, training=False)
+    features = keras.layers.GlobalAveragePooling2D()(features)
+    features = keras.layers.Dropout(0.3)(features)
+    outputs = keras.layers.Dense(len(classes), activation="softmax")(features)
+    model = keras.Model(inputs, outputs)
+
+    checkpoint = keras.callbacks.ModelCheckpoint(
+        str(checkpoint_path),
+        monitor="val_loss",
+        save_best_only=True,
+    )
+
+    def fit(epochs, learning_rate):
+        model.compile(
+            optimizer=keras.optimizers.Adam(learning_rate),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+        model.fit(
+            training,
+            epochs=epochs,
+            validation_data=validation,
+            callbacks=[
+                checkpoint,
+                keras.callbacks.EarlyStopping(monitor="val_loss", patience=5),
+                keras.callbacks.ReduceLROnPlateau(monitor="val_loss", patience=3),
+            ],
+            verbose=2,
+        )
+
+    fit(args.head_epochs, 1e-3)
+    if args.fine_tune_epochs:
+        model.load_weights(str(checkpoint_path))
+        backbone.trainable = True
+        for layer in backbone.layers[:-30]:
+            layer.trainable = False
+        for layer in backbone.layers[-30:]:
+            if isinstance(layer, keras.layers.BatchNormalization):
+                layer.trainable = False
+        fit(args.fine_tune_epochs, 1e-5)
+
+    best = keras.models.load_model(str(checkpoint_path), compile=False)
+    best.compile(loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    results = best.evaluate(test, verbose=0, return_dict=True)
+    payload = {
+        "classes": classes,
+        "seed": args.seed,
+        "training_images": len(training_files),
+        "validation_images": len(validation_files),
+        "test_images": len(test_files),
+        "head_epochs": args.head_epochs,
+        "fine_tune_epochs": args.fine_tune_epochs,
+        "limit_per_class": args.limit_per_class,
+        "imagenet_initialization": not args.random_init,
+        "tensorflow_version": tf.__version__,
+        "test": {key: float(value) for key, value in results.items()},
+    }
+
+    if args.predict_image:
+        image = keras.utils.load_img(args.predict_image, target_size=IMAGE_SIZE)
+        pixels = keras.utils.img_to_array(image)
+        probabilities = best.predict(pixels[None, ...], verbose=0)[0]
+        index = int(probabilities.argmax())
+        payload["prediction"] = {
+            "class": classes[index],
+            "probability": float(probabilities[index]),
+        }
+
+    metrics_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"Test loss: {results['loss']:.4f}, accuracy: {results['accuracy']:.4f}")
+    print(f"Metrics: {metrics_path}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", type=Path, required=True, help="Fruits-360 root")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("runs/fruit-classifier")
+    )
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--head-epochs", type=int, default=10)
+    parser.add_argument("--fine-tune-epochs", type=int, default=10)
+    parser.add_argument("--validation-fraction", type=float, default=0.2)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--classes", nargs="+", help="Limit to these class directory names"
+    )
+    parser.add_argument(
+        "--limit-per-class", type=int, help="Cap images per class in each split"
+    )
+    parser.add_argument(
+        "--random-init",
+        action="store_true",
+        help="Skip ImageNet weights for a smoke run",
+    )
+    parser.add_argument(
+        "--predict-image", type=Path, help="Classify one image after training"
+    )
+    args = parser.parse_args(argv)
+    if args.batch_size < 1 or args.head_epochs < 1 or args.fine_tune_epochs < 0:
+        parser.error(
+            "Batch size and head epochs must be positive, and fine-tune epochs nonnegative."
+        )
+    if not 0 < args.validation_fraction < 1:
+        parser.error("Validation fraction must be in (0, 1).")
+    if args.limit_per_class is not None and args.limit_per_class < 2:
+        parser.error("Limit per class must be at least two.")
+    if args.predict_image and not args.predict_image.is_file():
+        parser.error("The prediction image does not exist.")
+
+    try:
+        split = split_images(
+            args.dataset,
+            args.classes,
+            args.validation_fraction,
+            args.seed,
+            args.limit_per_class,
+        )
+        train(args, *split)
+    except (ValueError, FileExistsError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
